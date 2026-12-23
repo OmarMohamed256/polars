@@ -24,9 +24,15 @@ use crate::morsel::{MorselSeq, SourceToken};
 /// The number of hash partitions per pipeline.
 const PARTITIONS_PER_PIPELINE: usize = 16;
 
-/// Up to this many estimated groups, every pipeline reduces its own morsels and the results are
-/// merged.
-const MAX_LOCAL_GROUPS: usize = 1 << 16;
+/// Up to this many groups, every pipeline reduces its own morsels as they arrive. A single pipeline
+/// uses `MAX_MERGED_GROUPS` instead.
+const MAX_GROUPS_PER_PIPELINE: usize = 1 << 13;
+
+/// The number of rows a pipeline reduces before it checks its number of groups.
+const ROWS_PER_GROUPS_CHECK: usize = 1 << 13;
+
+/// Up to this many estimated groups, the groups of the pipelines are merged.
+const MAX_MERGED_GROUPS: usize = 1 << 16;
 
 /// The hash partitions are reduced over blocks of about this many rows per partition.
 const ROWS_PER_PARTITION_PER_BLOCK: usize = 4096;
@@ -50,8 +56,9 @@ pub struct ScalarWindowParams {
 }
 
 /// Evaluates scalar windows that share one partitioning. The input morsels are kept and reduced in
-/// parallel, per pipeline if there are few groups and per hash partition otherwise. Then the
-/// morsels are output again with the reduced value of their group appended.
+/// parallel. Every pipeline reduces its morsels as they arrive. If there turn out to be many groups,
+/// the morsels are split into hash partitions, which are reduced on their own. Then the morsels are
+/// output again with the reduced value of their group appended.
 ///
 /// The input morsels can be spilled until they are output. The partition keys of the input stay in
 /// memory until the reduction is done, the group of every row until its morsel is output, and the
@@ -79,10 +86,121 @@ struct LocalBuilder {
     input: PartitionedMorsels,
     /// The hashed keys of `input.morsels[i]`.
     hash_keys: Vec<HashKeys>,
+    /// The groups of the morsels, or `None` once the morsels are split into hash partitions.
+    groups: Option<LocalGroups>,
     sketch_per_p: Vec<CardinalitySketch>,
 }
 
-/// The input morsels of one pipeline, with their rows split into hash partitions.
+/// The reduced morsels of one pipeline.
+struct LocalGroups {
+    reducer: Reducer,
+    /// Up to this many groups are reduced on arrival.
+    max_groups: usize,
+    /// The group of every row of each morsel.
+    morsel_groups: Vec<Vec<IdxSize>>,
+    /// The row indices `0..n`, for the largest morsel height `n`.
+    all_rows: Vec<IdxSize>,
+}
+
+impl LocalGroups {
+    fn new(params: &ScalarWindowParams, max_groups: usize) -> Self {
+        Self {
+            reducer: Reducer::new(params, 0),
+            max_groups,
+            morsel_groups: Vec::new(),
+            all_rows: Vec::new(),
+        }
+    }
+
+    /// Reduces a morsel. Returns `false` if there are too many groups, after which `self` is
+    /// incomplete.
+    fn push(
+        &mut self,
+        params: &ScalarWindowParams,
+        df: &DataFrame,
+        hash_keys: &HashKeys,
+        seq: MorselSeq,
+    ) -> PolarsResult<bool> {
+        let inputs = window_inputs(params, df)?;
+        let height = df.height() as IdxSize;
+        self.all_rows.extend(self.all_rows.len() as IdxSize..height);
+        let rows = &self.all_rows[..height as usize];
+        let mut groups = Vec::with_capacity(rows.len());
+        for rows in rows.chunks(ROWS_PER_GROUPS_CHECK) {
+            // SAFETY: the rows are in-bounds of this morsel and its keys.
+            unsafe {
+                self.reducer
+                    .update(&inputs, hash_keys, rows, seq, &mut groups)?
+            };
+            if self.reducer.grouper.num_groups() as usize > self.max_groups {
+                return Ok(false);
+            }
+        }
+        self.morsel_groups.push(groups);
+        Ok(true)
+    }
+}
+
+impl LocalBuilder {
+    /// Keeps `morsel` as a spillable frame and reduces it, or splits it into hash partitions if
+    /// there are too many groups.
+    async fn push<C: ParameterFreeSpillContext>(
+        &mut self,
+        mut morsel: Morsel,
+        params: &ScalarWindowParams,
+        partitioner: &HashPartitioner,
+        random_state: &PlRandomState,
+        spill_ctx: &C,
+    ) -> PolarsResult<()> {
+        morsel.take_consume_token();
+        let seq = morsel.seq();
+        {
+            let mut df = morsel.df_mut().await;
+            // SAFETY: the lengths and names of the columns do not change.
+            let columns = unsafe { df.columns_mut_retain_schema() };
+            // Reading rows by index needs single-chunk columns.
+            for c in columns
+                .iter_mut()
+                .filter(|c| c.n_chunks() > 1 && params.read_schema.contains(c.name()))
+            {
+                *c = c.rechunk();
+            }
+            if self.input.record_bytes {
+                self.input.morsel_bytes.push(df.estimated_size(false));
+            }
+
+            let keys = df.select(params.key_encoder.schema().iter_names())?;
+            let hash_keys = params
+                .key_encoder
+                .hash_keys(&keys, random_state.clone(), true);
+            self.hash_keys.push(hash_keys);
+            if let Some(groups) = &mut self.groups
+                && !groups.push(params, &df, self.hash_keys.last().unwrap(), seq)?
+            {
+                self.groups = None;
+            }
+            if self.groups.is_none() {
+                self.partition(partitioner);
+            }
+        }
+        let sf = morsel.into_sf();
+        spill_ctx.register_no_spill_check(&sf);
+        memory_manager().spill().await;
+        self.input.morsels.push((seq, sf));
+        Ok(())
+    }
+
+    /// Splits the morsels that are not split yet into hash partitions.
+    fn partition(&mut self, partitioner: &HashPartitioner) {
+        for hash_keys in &self.hash_keys[self.input.num_partitioned()..] {
+            self.input
+                .partition(hash_keys, partitioner, &mut self.sketch_per_p);
+        }
+    }
+}
+
+/// The input morsels of one pipeline, with their rows split into hash partitions if there are many
+/// groups.
 struct PartitionedMorsels {
     pub morsels: Vec<(MorselSeq, SpillFrame)>,
     record_bytes: bool,
@@ -111,49 +229,21 @@ impl PartitionedMorsels {
         self.offsets_per_p[i * num_partitions + p]..self.offsets_per_p[(i + 1) * num_partitions + p]
     }
 
-    /// Splits the rows of `morsel` into partitions on the hash of its keys and keeps it as a
-    /// spillable frame. Returns the hashed keys.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn push<C: ParameterFreeSpillContext>(
+    /// The number of morsels that are split into partitions.
+    fn num_partitioned(&self) -> usize {
+        self.offsets_per_p.len() / self.idxs_per_p.len() - 1
+    }
+
+    /// Splits the rows of the next morsel into partitions on the hash of its keys.
+    fn partition(
         &mut self,
-        mut morsel: Morsel,
-        key_encoder: &KeyEncoder,
-        read_schema: &Schema,
+        hash_keys: &HashKeys,
         partitioner: &HashPartitioner,
-        random_state: &PlRandomState,
         sketches: &mut [CardinalitySketch],
-        spill_ctx: &C,
-    ) -> PolarsResult<HashKeys> {
-        morsel.take_consume_token();
-        {
-            let mut df = morsel.df_mut().await;
-            // SAFETY: the lengths and names of the columns do not change.
-            let columns = unsafe { df.columns_mut_retain_schema() };
-            // Reading rows by index needs single-chunk columns.
-            for c in columns
-                .iter_mut()
-                .filter(|c| c.n_chunks() > 1 && read_schema.contains(c.name()))
-            {
-                *c = c.rechunk();
-            }
-            if self.record_bytes {
-                self.morsel_bytes.push(df.estimated_size(false));
-            }
-        }
-        let keys = morsel
-            .df()
-            .await
-            .select(key_encoder.schema().iter_names())?;
-        let hash_keys = key_encoder.hash_keys(&keys, random_state.clone(), true);
+    ) {
         hash_keys.gen_idxs_per_partition(partitioner, &mut self.idxs_per_p, sketches, None, true);
         self.offsets_per_p
             .extend(self.idxs_per_p.iter().map(|idxs| idxs.len()));
-        let seq = morsel.seq();
-        let sf = morsel.into_sf();
-        spill_ctx.register_no_spill_check(&sf);
-        memory_manager().spill().await;
-        self.morsels.push((seq, sf));
-        Ok(hash_keys)
     }
 }
 
@@ -166,10 +256,18 @@ impl ScalarWindowNode {
         let num_partitions = num_pipelines * PARTITIONS_PER_PIPELINE;
         let budget = polars_config::config().ooc_memory_budget_bytes();
         let max_block_bytes = (budget != u64::MAX).then_some((budget / 8) as usize);
+        // The groups of a single pipeline are not merged, so more of them are worth reducing on
+        // arrival.
+        let max_groups = if num_pipelines == 1 {
+            MAX_MERGED_GROUPS
+        } else {
+            MAX_GROUPS_PER_PIPELINE
+        };
         let builders = (0..num_pipelines)
             .map(|_| LocalBuilder {
                 input: PartitionedMorsels::new(num_partitions, max_block_bytes.is_some()),
                 hash_keys: Vec::new(),
+                groups: Some(LocalGroups::new(&params, max_groups)),
                 sketch_per_p: vec![CardinalitySketch::new(); num_partitions],
             })
             .collect();
@@ -214,7 +312,7 @@ impl ComputeNode for ScalarWindowNode {
             let replay = Replay::new(
                 &self.params,
                 builders,
-                partitioner.num_partitions(),
+                partitioner,
                 random_state,
                 self.max_block_bytes,
             )?;
@@ -278,19 +376,9 @@ impl ComputeNode for ScalarWindowNode {
                 for (local, mut recv) in builders.iter_mut().zip(receivers) {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                         while let Ok(morsel) = recv.recv().await {
-                            let hash_keys = local
-                                .input
-                                .push(
-                                    morsel,
-                                    &params.key_encoder,
-                                    &params.read_schema,
-                                    partitioner,
-                                    random_state,
-                                    &mut local.sketch_per_p,
-                                    spill_ctx,
-                                )
+                            local
+                                .push(morsel, params, partitioner, random_state, spill_ctx)
                                 .await?;
-                            local.hash_keys.push(hash_keys);
                         }
                         Ok(())
                     }));
@@ -349,38 +437,42 @@ struct ReplayMorsel {
 impl Replay {
     fn new(
         params: &Arc<ScalarWindowParams>,
-        builders: Vec<LocalBuilder>,
-        num_partitions: usize,
+        mut builders: Vec<LocalBuilder>,
+        partitioner: &HashPartitioner,
         random_state: &PlRandomState,
         max_block_bytes: Option<usize>,
     ) -> PolarsResult<Self> {
-        let estimated_groups_per_p = RAYON.install(|| {
-            (0..num_partitions)
-                .into_par_iter()
-                .map(|p| {
-                    let mut sketch = CardinalitySketch::new();
-                    for builder in &builders {
-                        sketch.combine(&builder.sketch_per_p[p]);
-                    }
-                    sketch.estimate()
-                })
-                .collect::<Vec<_>>()
-        });
-        let estimated_groups = estimated_groups_per_p.iter().sum::<usize>();
-
-        let local = estimated_groups <= MAX_LOCAL_GROUPS;
+        let merged = merge_local_groups(params, &mut builders, random_state)?;
         if polars_config::config().verbose() {
-            let how = if local {
+            let how = if merged.is_some() {
                 "per pipeline"
             } else {
                 "per hash partition"
             };
-            eprintln!("[scalar-window]: reduce {how} (estimated groups: {estimated_groups})");
+            eprintln!("[scalar-window]: reduce {how}");
         }
-        let (groups, values) = if local {
-            reduce_locally(params, &builders, estimated_groups, random_state)?
-        } else {
-            reduce_partitions(params, &builders, &estimated_groups_per_p, max_block_bytes)?
+        let (groups, values) = match merged {
+            Some(merged) => merged,
+            None => {
+                RAYON.install(|| {
+                    builders
+                        .par_iter_mut()
+                        .for_each(|builder| builder.partition(partitioner))
+                });
+                let estimated_groups_per_p = RAYON.install(|| {
+                    (0..partitioner.num_partitions())
+                        .into_par_iter()
+                        .map(|p| {
+                            let mut sketch = CardinalitySketch::new();
+                            for builder in &builders {
+                                sketch.combine(&builder.sketch_per_p[p]);
+                            }
+                            sketch.estimate()
+                        })
+                        .collect::<Vec<_>>()
+                });
+                reduce_partitions(params, &builders, &estimated_groups_per_p, max_block_bytes)?
+            },
         };
 
         let mut morsels = builders
@@ -680,50 +772,63 @@ fn reduce_partitions(
     Ok((groups, values))
 }
 
-/// Reduces the morsels of every builder on its own, then merges the groups of the builders.
-fn reduce_locally(
+/// Merges the groups of the builders, or returns `None` if there are too many groups.
+fn merge_local_groups(
     params: &ScalarWindowParams,
-    builders: &[LocalBuilder],
-    estimated_groups: usize,
+    builders: &mut [LocalBuilder],
     random_state: &PlRandomState,
-) -> PolarsResult<(MorselGroups, DataFrame)> {
-    let locals = RAYON.install(|| {
-        builders
+) -> PolarsResult<Option<(MorselGroups, DataFrame)>> {
+    // A single pipeline has nothing to merge.
+    if let [builder] = builders {
+        return builder
+            .groups
+            .take()
+            .map(|local| Ok((vec![local.morsel_groups], local.reducer.finalize(params)?)))
+            .transpose();
+    }
+    let locals = builders
+        .iter_mut()
+        .map(|builder| builder.groups.take())
+        .collect::<Option<Vec<_>>>();
+    let Some(locals) = locals else {
+        return Ok(None);
+    };
+    let hash_keys = RAYON.install(|| {
+        locals
             .par_iter()
-            .map(|builder| {
-                let mut reducer = Reducer::new(params, 0);
-                let mut groups = Vec::with_capacity(builder.input.morsels.len());
-                let mut all_rows = Vec::new();
-                for ((seq, sf), hash_keys) in builder.input.morsels.iter().zip(&builder.hash_keys) {
-                    let inputs = window_inputs(params, &sf.get_blocking())?;
-                    let height = sf.height() as IdxSize;
-                    all_rows.extend(all_rows.len() as IdxSize..height);
-                    let rows = &all_rows[..height as usize];
-                    let mut ids = Vec::with_capacity(rows.len());
-                    // SAFETY: the rows are in-bounds of this morsel and its keys.
-                    unsafe { reducer.update(&inputs, hash_keys, rows, *seq, &mut ids)? };
-                    drop(inputs);
-                    memory_manager().spill_blocking();
-                    groups.push(ids);
-                }
-                Ok((reducer, groups))
+            .map(|local| {
+                let keys = params
+                    .key_encoder
+                    .get_keys_in_group_order(&*local.reducer.grouper);
+                params
+                    .key_encoder
+                    .hash_keys(&keys, random_state.clone(), true)
             })
-            .collect::<PolarsResult<Vec<_>>>()
-    })?;
+            .collect::<Vec<_>>()
+    });
+    let mut sketch = CardinalitySketch::new();
+    for hash_keys in &hash_keys {
+        hash_keys.sketch_cardinality(&mut sketch);
+    }
+    let estimated_groups = sketch.estimate();
+    if estimated_groups > MAX_MERGED_GROUPS {
+        return Ok(None);
+    }
 
     let mut merged = Reducer::new(params, estimated_groups);
     let mut groups = Vec::with_capacity(locals.len());
-    for (local, local_morsel_groups) in locals {
-        let keys = params.key_encoder.get_keys_in_group_order(&*local.grouper);
-        let hash_keys = params
-            .key_encoder
-            .hash_keys(&keys, random_state.clone(), true);
+    for (local, hash_keys) in locals.into_iter().zip(&hash_keys) {
+        let LocalGroups {
+            reducer: local,
+            morsel_groups,
+            ..
+        } = local;
         let local_groups = (0..local.grouper.num_groups()).collect::<Vec<_>>();
         let mut group_of_local_group = Vec::with_capacity(local_groups.len());
         // SAFETY: the local groups are the rows of `keys`.
         unsafe {
             merged.grouper.insert_keys_subset(
-                &hash_keys,
+                hash_keys,
                 &local_groups,
                 Some(&mut group_of_local_group),
             )
@@ -740,7 +845,7 @@ fn reduce_locally(
                 )?
             };
         }
-        groups.push((local_morsel_groups, group_of_local_group));
+        groups.push((morsel_groups, group_of_local_group));
     }
     let groups = RAYON.install(|| {
         groups
@@ -754,5 +859,5 @@ fn reduce_locally(
             })
             .collect()
     });
-    Ok((groups, merged.finalize(params)?))
+    Ok(Some((groups, merged.finalize(params)?)))
 }
